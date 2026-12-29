@@ -41,3 +41,7 @@ jobs:
         with:
           name: syncemu-apk
           path: build/apk/*.apk
+
+      - name: Build APK
+        run: yes | flet build apk --arch arm64-v8a -v
+
