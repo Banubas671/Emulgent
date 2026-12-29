@@ -1,6 +1,6 @@
 [project]
-name = "syncemu"
-version = "0.17.0"
+name = "Emulgent"
+version = "0.26.0"
 description = "Launcher and save sync for emulators"
 requires-python = ">=3.10"
 dependencies = [
@@ -11,9 +11,9 @@ dependencies = [
 ]
 
 [tool.flet]
-org = "com.syncemu"
-product = "SyncEmu"
-company = "SyncEmu"
+org = "com.emulgent"
+product = "Emulgent"
+company = "Emulgent"
 
 [tool.flet.android]
 min_sdk_version = 24
