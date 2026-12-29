@@ -731,12 +731,13 @@ def main(page: ft.Page):
                         title,
                         size=15,
                         weight=ft.FontWeight.W_600,
-                        text_align=ft.TextAlign.SYNC_ITEM_WIDTH - 40,
+                        width=SYNC_ITEM_WIDTH,
                     ),
                     *items,
                 ],
             ),
         )
+
 
     def build_cover_widget(game: dict) -> ft.Control:
         cover_path = game.get("cover", "")
@@ -818,6 +819,12 @@ def main(page: ft.Page):
         exe_path = Path(exe_str) if exe_str else None
         if not exe_path or not exe_path.is_file():
                 return
+
+        subprocess.Popen(
+            [str(exe_path), game["path"]],
+            cwd=str(exe_path.parent),
+        )
+
 
     def set_overlay_cover(game: dict):
         overlay_cover_holder.content = ft.Stack(
