@@ -14,7 +14,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 CREDENTIALS_FILE = APP_DIR / "credentials.json"
 TOKEN_FILE = DATA_DIR / "token.json"
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
-DRIVE_FOLDER_NAME = "EmuSync"
+DRIVE_FOLDER_NAME = "Emulgent"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
 
