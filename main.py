@@ -2,14 +2,17 @@ import asyncio
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import threading
+import time
 import urllib.parse
 import urllib.request
 import zipfile
@@ -22,12 +25,17 @@ DATA_DIR = Path(os.environ.get("FLET_APP_STORAGE_DATA") or APP_DIR)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LIBRARY_FILE = DATA_DIR / "library.json"
 COVERS_DIR = DATA_DIR / "covers"
-GAME_EXTENSIONS = ["iso", "cso", "chd", "pbp"]
+GAME_EXTENSIONS = ["iso", "cso", "chd", "pbp", "bin", "cue"]
 IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"]
 PSP_MAX_BYTES = int(1.8 * 1024 * 1024 * 1024)
+LAN_PORT = 8765
+DISCOVERY_PORT = 8766
+DISCOVERY_MAGIC = "EMULGEN_DISCOVER_V1"
+SYNC_ITEM_WIDTH = 230
 THUMB_REPOS = {
     "psp": "libretro-thumbnails/Sony_-_PlayStation_Portable",
     "ps2": "libretro-thumbnails/Sony_-_PlayStation_2",
+    "ps1": "libretro-thumbnails/Sony_-_PlayStation_1",
 }
 _repo_index_cache: dict[str, list[str]] = {}
 
@@ -70,6 +78,204 @@ def unpack_saves_with_rollback(zip_path: Path, target_folder: Path) -> Path | No
     return rollback_dir
 
 
+def get_local_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+
+
+def normalize_peer_base(raw_peer: str) -> str:
+    cleaned = raw_peer.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if not cleaned.startswith("http://") and not cleaned.startswith("https://"):
+        cleaned = f"http://{cleaned}"
+    parsed = urllib.parse.urlparse(cleaned)
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    port = parsed.port or LAN_PORT
+    return f"http://{host}:{port}"
+
+
+def start_lan_server(get_saves_folder, port: int = LAN_PORT) -> ThreadingHTTPServer:
+    class LanSyncHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            folder = Path(get_saves_folder())
+            if self.path == "/manifest.json":
+                if not folder.is_dir():
+                    self.send_error(404, "Saves folder not found")
+                    return
+                _, manifest_path, _ = pack_saves(folder)
+                payload = manifest_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if self.path == "/saves.zip":
+                if not folder.is_dir():
+                    self.send_error(404, "Saves folder not found")
+                    return
+                zip_path, _, _ = pack_saves(folder)
+                payload = zip_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            self.send_error(404, "Not found")
+
+        def do_POST(self):
+            if self.path != "/saves.zip":
+                self.send_error(404, "Not found")
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                self.send_error(400, "Empty body")
+                return
+            incoming_zip = DATA_DIR / "lan_incoming_saves.zip"
+            incoming_zip.write_bytes(self.rfile.read(length))
+            folder = Path(get_saves_folder())
+            unpack_saves_with_rollback(incoming_zip, folder)
+            reply = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), LanSyncHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def start_udp_responder(stop_event: threading.Event, http_port: int = LAN_PORT) -> None:
+    def responder():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", DISCOVERY_PORT))
+            sock.settimeout(0.5)
+            while not stop_event.is_set():
+                try:
+                    data, addr = sock.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if data.decode("utf-8", errors="ignore").strip() == DISCOVERY_MAGIC:
+                    info = {
+                        "app": "Emulgent",
+                        "name": platform.node() or "Device",
+                        "platform": platform.system().lower(),
+                        "port": http_port,
+                    }
+                    reply = json.dumps(info, ensure_ascii=False).encode("utf-8")
+                    try:
+                        sock.sendto(reply, addr)
+                    except OSError:
+                        pass
+        finally:
+            sock.close()
+
+    threading.Thread(target=responder, daemon=True).start()
+
+
+def discover_lan_peers(timeout_sec: float = 1.6) -> list[dict]:
+    local_ip = get_local_ip()
+    found: dict[str, dict] = {}
+    targets = ["255.255.255.255"]
+    parts = local_ip.split(".")
+    if len(parts) == 4 and local_ip != "127.0.0.1":
+        subnet_bcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+        if subnet_bcast not in targets:
+            targets.append(subnet_bcast)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.25)
+        payload = DISCOVERY_MAGIC.encode("utf-8")
+        for target in targets:
+            try:
+                sock.sendto(payload, (target, DISCOVERY_PORT))
+            except OSError:
+                pass
+
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                data, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            sender_ip = addr[0]
+            if sender_ip == local_ip:
+                continue
+            try:
+                info = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(info, dict) or info.get("app") != "Emulgent":
+                continue
+            port = int(info.get("port") or LAN_PORT)
+            peer_key = f"{sender_ip}:{port}"
+            found[peer_key] = {
+                "address": peer_key,
+                "name": str(info.get("name") or sender_ip),
+                "platform": str(info.get("platform") or ""),
+            }
+    finally:
+        sock.close()
+
+    return sorted(found.values(), key=lambda p: p["name"].lower())
+
+
+def push_saves_lan(peer_raw: str, source_folder: Path) -> None:
+    base = normalize_peer_base(peer_raw)
+    if not base:
+        raise ValueError("Empty peer address")
+    zip_path, _, _ = pack_saves(source_folder)
+    payload = zip_path.read_bytes()
+    req = urllib.request.Request(
+        f"{base}/saves.zip",
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/zip",
+            "Content-Length": str(len(payload)),
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        resp.read()
+
+
+def pull_saves_lan(peer_raw: str, target_folder: Path) -> Path | None:
+    base = normalize_peer_base(peer_raw)
+    if not base:
+        raise ValueError("Empty peer address")
+    incoming_zip = DATA_DIR / "lan_downloaded_saves.zip"
+    req = urllib.request.Request(f"{base}/saves.zip", method="GET")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        incoming_zip.write_bytes(resp.read())
+    return unpack_saves_with_rollback(incoming_zip, target_folder)
+
+
 def detect_platform(file_path: Path) -> str:
     lower_path = str(file_path).lower()
     if "ps1" in lower_path or "duckstation" in lower_path or "psx" in lower_path:
@@ -89,6 +295,20 @@ def detect_platform(file_path: Path) -> str:
         pass
     return "psp"
 
+def format_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} Б"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} КБ"
+    return f"{num_bytes / (1024 * 1024):.1f} МБ"
+
+def count_by_platform(games: list[dict]) -> dict[str, int]:
+    counts = {}
+    for game in games:
+        plat = game["platform"]
+        counts[plat] = counts.get(plat, 0) + 1
+    return counts
+
 
 def load_library() -> dict:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -97,15 +317,20 @@ def load_library() -> dict:
             data = json.loads(LIBRARY_FILE.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 data.setdefault("games", [])
-                data.setdefault("emulators", {"psp": "", "ps2": ""})
+                emulators = data.setdefault("emulators", {})
+                emulators.setdefault("psp", "")
+                emulators.setdefault("ps1", "")
+                emulators.setdefault("ps2", "")
                 data.setdefault("theme", "dark")
+                data.setdefault("lan_peer", "")
                 return data
         except (OSError, json.JSONDecodeError):
             pass
     return {
         "games": [],
-        "emulators": {"psp": "", "ps2": ""},
+        "emulators": {"psp": "", "ps2": "", "ps1": ""},
         "theme": "light",
+        "lan_peer": "",
     }
 
 
@@ -138,7 +363,7 @@ def _get_boxart_names(plat: str) -> list[str]:
         return []
 
     tree_url = f"https://api.github.com/repos/{repo}/git/trees/HEAD?recursive=1"
-    req = urllib.request.Request(tree_url, headers={"User-Agent": "SyncEmu/0.17"})
+    req = urllib.request.Request(tree_url, headers={"User-Agent": "Emulgent/0.26"})
     names: list[str] = []
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -150,7 +375,7 @@ def _get_boxart_names(plat: str) -> list[str]:
                 names.append(path_str[len(prefix):])
     except Exception:
         fallback_url = f"https://api.github.com/repos/{repo}/contents/Named_Boxarts"
-        req_fb = urllib.request.Request(fallback_url, headers={"User-Agent": "SyncEmu/0.17"})
+        req_fb = urllib.request.Request(fallback_url, headers={"User-Agent": "Emulgent/0.26"})
         with urllib.request.urlopen(req_fb, timeout=15) as resp:
             items = json.loads(resp.read().decode("utf-8"))
         names = [
@@ -247,7 +472,7 @@ def fetch_online_cover(title: str, plat: str, game_id: str) -> str | None:
     target = COVERS_DIR / f"{game_id}.png"
     encoded = urllib.parse.quote(best_name)
     raw_url = f"https://raw.githubusercontent.com/{repo}/HEAD/Named_Boxarts/{encoded}"
-    req = urllib.request.Request(raw_url, headers={"User-Agent": "SyncEmu/0.17"})
+    req = urllib.request.Request(raw_url, headers={"User-Agent": "Emulgent/0.26"})
     with urllib.request.urlopen(req, timeout=15) as resp:
         target.write_bytes(resp.read())
     return str(target)
@@ -258,7 +483,7 @@ def make_game_id(game_path: str) -> str:
 
 
 def main(page: ft.Page):
-    page.title = "SyncEmu 0.17"
+    page.title = "Emulgent 0.26"
     page.window.width = 760
     page.window.height = 840
     page.padding = 0
@@ -269,11 +494,14 @@ def main(page: ft.Page):
         ft.ThemeMode.DARK if library.get("theme") == "dark" else ft.ThemeMode.LIGHT
     )
 
-    tab_order = ["all", "psp", "ps2"]
+    tab_order = ["all", "psp", "ps1", "ps2"]
     active_filter = "all"
     selected_game: dict | None = None
     anim_ticket = 0
     tab_anim_ticket = 0
+    help_anim_ticket = 0
+    lan_server: ThreadingHTTPServer | None = None
+    discovery_stop: threading.Event | None = None
 
     page.drawer = ft.NavigationDrawer(
         controls=[
@@ -283,11 +511,11 @@ def main(page: ft.Page):
             ),
             ft.NavigationDrawerDestination(
                 icon=ft.Icons.CLOUD_OUTLINED,
-                label="Синхронизация",
+                label="Синхронизация (облако)",
             ),
             ft.NavigationDrawerDestination(
                 icon=ft.Icons.WIFI,
-                label="Локальная сеть",
+                label="Синхронизация (локально)",
             ),
             ft.NavigationDrawerDestination(
                 icon=ft.Icons.SETTINGS_OUTLINED,
@@ -313,7 +541,7 @@ def main(page: ft.Page):
                     on_click=open_drawer,
                 ),
                 ft.Text(
-                    "SyncEmu 0.17",
+                    "Emulgent 0.26",
                     size=20,
                     weight=ft.FontWeight.W_500,
                 ),
@@ -342,11 +570,173 @@ def main(page: ft.Page):
     saves_input = ft.TextField(
         label="Папка сохранений эмулятора",
         value=str(DATA_DIR / "saves"),
+        width=SYNC_ITEM_WIDTH,
+        text_align=ft.TextAlign.CENTER,
     )
-    emu_input = ft.TextField(
-        label="Путь к .exe эмулятора",
-        value="",
+    lan_peer_input = ft.TextField(
+        label="IP или IP:порт другого устройства",
+        value=library.get("lan_peer", ""),
+        width=SYNC_ITEM_WIDTH,
+        text_align=ft.TextAlign.CENTER,
     )
+    lan_peers_list = ft.Column(
+        spacing=6,
+        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+    )
+    lan_status = ft.Text(
+        f"Адрес вашего устройства: {get_local_ip()}:{LAN_PORT}",
+        text_align=ft.TextAlign.CENTER,
+    )
+
+    help_dialog_title = ft.Text(
+        "",
+        size=18,
+        weight=ft.FontWeight.BOLD,
+        text_align=ft.TextAlign.CENTER,
+    )
+    help_dialog_body = ft.Text(
+        "",
+        size=15,
+        text_align=ft.TextAlign.CENTER,
+    )
+
+    async def close_help_modal(_=None):
+        nonlocal help_anim_ticket
+        help_anim_ticket += 1
+        current_ticket = help_anim_ticket
+
+        help_backdrop.opacity = 0
+        help_card.opacity = 0
+        help_card.scale = 0.88
+        page.update()
+
+        await asyncio.sleep(0.24)
+        if help_anim_ticket == current_ticket:
+            help_overlay_root.visible = False
+            page.update()
+
+    async def open_help_modal(title: str, description: str):
+        nonlocal help_anim_ticket
+        help_anim_ticket += 1
+        current_ticket = help_anim_ticket
+
+        help_dialog_title.value = title
+        help_dialog_body.value = description
+        help_backdrop.opacity = 0
+        help_card.opacity = 0
+        help_card.scale = 0.88
+        help_overlay_root.visible = True
+        page.update()
+
+        await asyncio.sleep(0.02)
+        if help_anim_ticket != current_ticket:
+            return
+
+        help_backdrop.opacity = 1
+        help_card.opacity = 1
+        help_card.scale = 1.0
+        page.update()
+
+    help_card = ft.Container(
+        width=360,
+        padding=ft.Padding.all(20),
+        border_radius=ft.BorderRadius.all(14),
+        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+        opacity=0,
+        scale=0.88,
+        animate_opacity=ft.Animation(220, ft.AnimationCurve.EASE_OUT),
+        animate_scale=ft.Animation(240, ft.AnimationCurve.EASE_OUT_CUBIC),
+        content=ft.Column(
+            tight=True,
+            spacing=12,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                help_dialog_title,
+                help_dialog_body,
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    controls=[
+                        ft.TextButton("Понятно", on_click=close_help_modal),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    help_backdrop = ft.Container(
+        left=0,
+        top=0,
+        right=0,
+        bottom=0,
+        bgcolor=ft.Colors.with_opacity(0.62, ft.Colors.BLACK),
+        opacity=0,
+        animate_opacity=ft.Animation(220, ft.AnimationCurve.EASE_OUT),
+        on_click=close_help_modal,
+    )
+
+    help_overlay_root = ft.Stack(
+        visible=False,
+        left=0,
+        top=0,
+        right=0,
+        bottom=0,
+        controls=[
+            help_backdrop,
+            ft.Container(
+                left=0,
+                top=0,
+                right=0,
+                bottom=0,
+                padding=ft.Padding.all(24),
+                alignment=ft.Alignment(0, 0),
+                content=help_card,
+            ),
+        ],
+    )
+
+    def make_help_row(control: ft.Control, help_title: str, help_text: str) -> ft.Row:
+        return ft.Row(
+            alignment=ft.MainAxisAlignment.CENTER,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=8,
+            controls=[
+                control,
+                ft.IconButton(
+                    icon=ft.Icons.HELP_OUTLINE,
+                    icon_size=22,
+                    tooltip="Подробнее",
+                    on_click=lambda _: page.run_task(open_help_modal, help_title, help_text),
+                ),
+            ],
+        )
+
+    def make_sync_action_row(button: ft.Button, help_title: str, help_text: str) -> ft.Row:
+        button.width = SYNC_ITEM_WIDTH
+        button.style = ft.ButtonStyle(alignment=ft.Alignment(0, 0))
+        return make_help_row(button, help_title, help_text)
+
+    def make_sync_category(title: str, items: list[ft.Control]) -> ft.Container:
+        return ft.Container(
+            width=370,
+            padding=ft.Padding.symmetric(horizontal=14, vertical=12),
+            border_radius=ft.BorderRadius.all(12),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            content=ft.Column(
+                spacing=10,
+                horizontal_alignment=ft.CrossAxisAlignment.START,
+                controls=[
+                    ft.Text(
+                        title,
+                        size=15,
+                        weight=ft.FontWeight.W_600,
+                        text_align=ft.TextAlign.SYNC_ITEM_WIDTH - 40,
+                    ),
+                    *items,
+                ],
+            ),
+        )
 
     def build_cover_widget(game: dict) -> ft.Control:
         cover_path = game.get("cover", "")
@@ -478,6 +868,7 @@ def main(page: ft.Page):
         await close_game_overlay()
 
     overlay_button_style = ft.ButtonStyle(
+        alignment=ft.Alignment(0, 0),
         padding=ft.Padding.symmetric(horizontal=24, vertical=18),
         text_style=ft.TextStyle(size=17, weight=ft.FontWeight.W_600),
     )
@@ -634,19 +1025,21 @@ def main(page: ft.Page):
             content=ft.Stack(
                 expand=True,
                 controls=[
-                    ft.GestureDetector(
+                    ft.Container(
                         left=0,
                         top=0,
                         right=0,
                         bottom=0,
-                        on_tap=lambda _, g=game: launch_game(g),
+                        on_click=lambda _, g=game: launch_game(g),
                         content=ft.Stack(
                             expand=True,
-                            controls=[build_cover_widget(game)],
+                            controls=[
+                                build_cover_widget(game),
+                                dim_layer,
+                                glow_layer,
+                            ],
                         ),
                     ),
-                    dim_layer,
-                    glow_layer,
                     ft.Container(
                         right=6,
                         top=6,
@@ -687,6 +1080,11 @@ def main(page: ft.Page):
         visible=False,
         on_click=lambda _: page.run_task(choose_emulator, "psp"),
     )
+    emu_ps1_btn = ft.Button(
+        "Эмулятор PS1",
+        visible=False,
+        on_click=lambda _: page.run_task(choose_emulator, "ps1"),
+    )
     emu_ps2_btn = ft.Button(
         "Эмулятор PS2",
         visible=False,
@@ -695,6 +1093,7 @@ def main(page: ft.Page):
 
     def sync_emu_buttons():
         emu_psp_btn.visible = active_filter == "psp"
+        emu_ps1_btn.visible = active_filter == "ps1"
         emu_ps2_btn.visible = active_filter == "ps2"
 
     def render_games():
@@ -757,9 +1156,13 @@ def main(page: ft.Page):
         add_game_paths(paths)
 
     async def choose_emulator(plat: str):
+        if page.platform == ft.PagePlatform.ANDROID:
+            exts = ["apk"]
+        else:
+            exts = ["exe"]
         files = await ft.FilePicker().pick_files(
             allow_multiple=False,
-            allowed_extensions=["exe"],
+            allowed_extensions=exts,
         )
         if not files or not files[0].path:
             return
@@ -849,15 +1252,109 @@ def main(page: ft.Page):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def on_launch_and_pack(_):
-        exe_path = Path(emu_input.value.strip())
+    def select_discovered_peer(addr: str):
+        lan_peer_input.value = addr
+        library["lan_peer"] = addr
+        save_library(library)
+        lan_status.value = f"Выбрано устройство: {addr}"
+        page.update()
+
+    def on_scan_lan_peers(_=None):
+        lan_status.value = "Поиск устройств Emulgent в локальной сети..."
+        page.update()
+
+        def worker():
+            peers = discover_lan_peers()
+            lan_peers_list.controls.clear()
+            if not peers:
+                lan_status.value = "Устройства не найдены. Включите приём на втором устройстве."
+            else:
+                for peer in peers:
+                    label = f"{peer['name']} ({peer['address']})"
+                    lan_peers_list.controls.append(
+                        ft.Button(
+                            label,
+                            style=ft.ButtonStyle(alignment=ft.Alignment(0, 0)),
+                            on_click=lambda _, a=peer["address"]: select_discovered_peer(a),
+                        )
+                    )
+                lan_status.value = f"Найдено устройств: {len(peers)}"
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_toggle_lan_server(_):
+        nonlocal lan_server, discovery_stop
+        if lan_server is None:
+            try:
+                lan_server = start_lan_server(lambda: saves_input.value.strip(), LAN_PORT)
+                discovery_stop = threading.Event()
+                start_udp_responder(discovery_stop, LAN_PORT)
+                lan_server_btn.content = "Остановить приём по сети"
+                lan_status.value = f"Сервер и автопоиск активны: {get_local_ip()}:{LAN_PORT}"
+            except OSError as exc:
+                lan_status.value = f"Ошибка запуска сервера: {exc}"
+        else:
+            if discovery_stop is not None:
+                discovery_stop.set()
+                discovery_stop = None
+            lan_server.shutdown()
+            lan_server.server_close()
+            lan_server = None
+            lan_server_btn.content = "Включить приём по сети"
+            lan_status.value = f"Сервер остановлен ({get_local_ip()}:{LAN_PORT})"
+        page.update()
+
+    def on_lan_push(_):
+        peer = lan_peer_input.value.strip()
         folder = Path(saves_input.value.strip())
-        if not exe_path.is_file() or not folder.is_dir():
+        library["lan_peer"] = peer
+        save_library(library)
+        if not peer or not folder.is_dir():
+            lan_status.value = "Укажите IP другого устройства и существующую папку сохранений."
+            page.update()
             return
 
-        proc = subprocess.Popen([str(exe_path)], cwd=str(exe_path.parent))
-        proc.wait()
-        pack_saves(folder)
+        lan_status.value = "Отправка сохранений по локальной сети..."
+        page.update()
+
+        def worker():
+            try:
+                push_saves_lan(peer, folder)
+                lan_status.value = f"Сохранения отправлены на {normalize_peer_base(peer)}"
+            except Exception as exc:
+                lan_status.value = f"Ошибка отправки: {exc}"
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_lan_pull(_):
+        peer = lan_peer_input.value.strip()
+        folder = Path(saves_input.value.strip())
+        library["lan_peer"] = peer
+        save_library(library)
+        if not peer or not str(folder).strip():
+            lan_status.value = "Укажите IP другого устройства и папку сохранений."
+            page.update()
+            return
+
+        lan_status.value = "Загрузка сохранений по локальной сети..."
+        page.update()
+
+        def worker():
+            try:
+                pull_saves_lan(peer, folder)
+                lan_status.value = f"Сохранения получены с {normalize_peer_base(peer)}"
+            except Exception as exc:
+                lan_status.value = f"Ошибка получения: {exc}"
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    lan_server_btn = ft.Button(
+        "Включить приём по сети",
+        on_click=on_toggle_lan_server,
+    )
 
     def on_theme_change(e):
         is_dark = bool(e.control.value)
@@ -880,25 +1377,33 @@ def main(page: ft.Page):
         padding=ft.Padding.all(14),
         content=ft.Column(
             expand=True,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
                 ft.Row(
                     alignment=ft.MainAxisAlignment.CENTER,
                     controls=[
                         ft.Button("Всё", on_click=lambda _: page.run_task(set_filter, "all")),
                         ft.Button("PSP", on_click=lambda _: page.run_task(set_filter, "psp")),
+                        ft.Button("PS1", on_click=lambda _: page.run_task(set_filter, "ps1")),
                         ft.Button("PS2", on_click=lambda _: page.run_task(set_filter, "ps2")),
                     ],
                 ),
                 grid_carousel_holder,
-                ft.Row(
-                    wrap=True,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    controls=[
-                        ft.Button("Добавить игры", on_click=add_games_files),
-                        ft.Button("Папка с играми", on_click=add_games_folder),
-                        emu_psp_btn,
-                        emu_ps2_btn,
-                    ],
+                ft.Container(
+                    width=float("inf"),
+                    alignment=ft.Alignment(0, 0),
+                    content=ft.Row(
+                        wrap=True,
+                        alignment=ft.MainAxisAlignment.CENTER,
+                        run_alignment=ft.MainAxisAlignment.CENTER,
+                        controls=[
+                            ft.Button("Добавить игры", on_click=add_games_files),
+                            ft.Button("Папка с играми", on_click=add_games_folder),
+                            emu_psp_btn,
+                            emu_ps1_btn,
+                            emu_ps2_btn,
+                        ],
+                    ),
                 ),
             ],
         ),
@@ -911,26 +1416,43 @@ def main(page: ft.Page):
         bottom=0,
         padding=ft.Padding.all(14),
         content=ft.Column(
-            spacing=12,
+            scroll=ft.ScrollMode.AUTO,
+            spacing=14,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                saves_input,
-                emu_input,
-                ft.Row(
-                    wrap=True,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    controls=[
-                        ft.Button("Выбрать папку сохранений", on_click=choose_folder),
-                        ft.Button("Упаковать в saves.zip", on_click=on_pack),
-                        ft.Button("Запустить и упаковать после выхода", on_click=on_launch_and_pack),
+                make_sync_category(
+                    "Папка сохранений",
+                    [
+                        make_help_row(
+                            saves_input,
+                            "Папка сохранений эмулятора",
+                            "Укажите вручную или выберите кнопкой ниже папку, где ваш эмулятор хранит карты памяти и сохранения.",
+                        ),
+                        make_sync_action_row(
+                            ft.Button("Выбрать папку сохранений", on_click=choose_folder),
+                            "Выбрать папку сохранений",
+                            "Открывает выбор папки, где ваш эмулятор хранит карты памяти и сохранения.",
+                        ),
+                        make_sync_action_row(
+                            ft.Button("Упаковать в saves.zip", on_click=on_pack),
+                            "Упаковать в saves.zip",
+                            "Собирает выбранную вами папку сохранений в архив saves.zip и создаёт рядом файл manifest.json.",
+                        ),
                     ],
                 ),
-                ft.Row(
-                    wrap=True,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    controls=[
-                        ft.Button("Загрузить в Google Диск", on_click=on_upload_cloud),
-                        ft.Button("Скачать из Google Диска", on_click=on_download_cloud),
+                make_sync_category(
+                    "Обмен с Google Диском",
+                    [
+                        make_sync_action_row(
+                            ft.Button("Загрузить в Google Диск", on_click=on_upload_cloud),
+                            "Загрузить в Google Диск",
+                            "Упаковывает ваши сохранения и отправляет saves.zip и manifest.json в папку EmuSync на вашем Google Диске.",
+                        ),
+                        make_sync_action_row(
+                            ft.Button("Скачать из Google Диска", on_click=on_download_cloud),
+                            "Скачать из Google Диска",
+                            "Скачивает saves.zip с вашего Google Диска и распаковывает его в папку сохранений с резервной копией в _rollback.",
+                        ),
                     ],
                 ),
             ],
@@ -943,7 +1465,55 @@ def main(page: ft.Page):
         right=0,
         bottom=0,
         padding=ft.Padding.all(14),
-        content=ft.Column(),
+        content=ft.Column(
+            scroll=ft.ScrollMode.AUTO,
+            spacing=14,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                make_sync_category(
+                    "Подключение и поиск",
+                    [
+                        make_help_row(
+                            lan_peer_input,
+                            "Адрес другого устройства",
+                            "Введите локальный IP (или IP:порт) второго устройства в вашей Wi-Fi сети либо выберите его ниже после поиска.",
+                        ),
+                        make_sync_action_row(
+                            lan_server_btn,
+                            "Приём по сети",
+                            "Делает ваше устройство видимым в локальной Wi-Fi сети, чтобы второе устройство могло подключиться и передать или забрать сохранения.",
+                        ),
+                        make_sync_action_row(
+                            ft.Button("Найти устройства", on_click=on_scan_lan_peers),
+                            "Найти устройства",
+                            "Ищет в вашей локальной сети устройства с включённым приёмом и подставляет выбранный адрес в поле выше.",
+                        ),
+                        lan_peers_list,
+                        lan_status,
+                    ],
+                ),
+                make_sync_category(
+                    "Передача сохранений",
+                    [
+                        make_sync_action_row(
+                            ft.Button("Выбрать папку сохранений", on_click=choose_folder),
+                            "Выбрать папку сохранений",
+                            "Позволяет указать папку на вашем устройстве, из которой будут отправляться или куда будут сохраняться файлы.",
+                        ),
+                        make_sync_action_row(
+                            ft.Button("Отправить по сети", on_click=on_lan_push),
+                            "Отправить по сети",
+                            "Упаковывает ваши сохранения и передаёт их на выбранное устройство. Прежние файлы там сохраняются в _rollback.",
+                        ),
+                        make_sync_action_row(
+                            ft.Button("Получить по сети", on_click=on_lan_pull),
+                            "Получить по сети",
+                            "Забирает сохранения с выбранного устройства и распаковывает их к вам с резервной копией в _rollback.",
+                        ),
+                    ],
+                ),
+            ],
+        ),
     )
     settings_view = ft.Container(
         visible=False,
@@ -968,6 +1538,8 @@ def main(page: ft.Page):
         settings_view.visible = idx == 3
         await page.close_drawer()
         page.update()
+        if idx == 2:
+            on_scan_lan_peers()
 
     page.drawer.on_change = on_drawer_change
     page.add(
@@ -994,6 +1566,7 @@ def main(page: ft.Page):
                     ],
                 ),
                 overlay_root,
+                help_overlay_root,
             ],
         )
     )
