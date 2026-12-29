@@ -807,17 +807,17 @@ def main(page: ft.Page):
             overlay_root.visible = False
             page.update()
 
-    def launch_game(game: dict):
+    async def launch_game(game: dict):
         plat = game["platform"]
+        if page.platform == ft.PagePlatform.ANDROID:
+            game_uri = Path(game["path"]).as_uri()
+            await page.launch_url(game_uri)
+            return
+
         exe_str = library["emulators"].get(plat, "")
         exe_path = Path(exe_str) if exe_str else None
         if not exe_path or not exe_path.is_file():
-            return
-
-        subprocess.Popen(
-            [str(exe_path), game["path"]],
-            cwd=str(exe_path.parent),
-        )
+                return
 
     def set_overlay_cover(game: dict):
         overlay_cover_holder.content = ft.Stack(
