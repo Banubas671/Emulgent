@@ -1,0 +1,19 @@
+[project]
+name = "syncemu"
+version = "0.16.0"
+description = "Launcher and save sync for emulators"
+requires-python = ">=3.10"
+dependencies = [
+    "flet",
+    "google-api-python-client",
+    "google-auth-httplib2",
+    "google-auth-oauthlib",
+]
+
+[tool.flet]
+org = "com.syncemu"
+product = "SyncEmu"
+company = "SyncEmu"
+
+[tool.flet.android]
+min_sdk_version = 23
