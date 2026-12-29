@@ -1,6 +1,6 @@
 [project]
 name = "syncemu"
-version = "0.16.0"
+version = "0.17.0"
 description = "Launcher and save sync for emulators"
 requires-python = ">=3.10"
 dependencies = [
@@ -16,4 +16,4 @@ product = "SyncEmu"
 company = "SyncEmu"
 
 [tool.flet.android]
-min_sdk_version = 23
+min_sdk_version = 24
